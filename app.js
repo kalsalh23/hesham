@@ -272,9 +272,13 @@ async function deletePatientFlow(patient, fromArchive) {
   toast(`تم حذف المريض «${patient.name}» وكل مراجعاته من الأرشيف`, "success");
 
   if (fromArchive) {
-    archiveCache = archiveCache.filter((x) => x.id !== patient.id);
-    $("statTotal").textContent = archiveCache.length;
-    renderArchive($("archiveSearch").value);
+    // إعادة تحميل الصفحة الحالية والأعداد من الخادم بعد الحذف (مع الحفاظ على موضع الترقيم)
+    try {
+      const { data: stats } = await sb.rpc("patient_stats");
+      $("statTotal").textContent = stats?.total_patients ?? "—";
+      $("statVisits").textContent = stats?.total_visits ?? "—";
+    } catch (e) { console.error(e); }
+    await fetchArchivePage();
     if (currentPatient && currentPatient.id === patient.id) resetReturning();
   } else {
     resetReturning();
@@ -604,56 +608,69 @@ $("pdfBtn").addEventListener("click", async () => {
 /* =====================================================
    أرشيف المرضى
    ===================================================== */
-let archiveCache = [];
+let archivePage = 0;
+const ARCHIVE_PAGE_SIZE = 25;
+let archiveQuery = "";
 
 async function loadArchive() {
+  archivePage = 0;
+  archiveQuery = "";
+  $("archiveSearch").value = "";
+  // العدد الفعلي من قاعدة البيانات عبر دالة RPC (يتجاوز حد 1000 ولا يتأثر بحدود PostgREST)
+  try {
+    const { data: stats } = await sb.rpc("patient_stats");
+    $("statTotal").textContent = stats?.total_patients ?? "—";
+    $("statVisits").textContent = stats?.total_visits ?? "—";
+  } catch (e) { console.error(e); }
+  await fetchArchivePage();
+}
+
+async function fetchArchivePage() {
   const body = $("archiveBody");
   body.innerHTML = `<tr><td colspan="7" style="color:var(--muted)">جارٍ تحميل الأرشيف…</td></tr>`;
   try {
-    // تحميل كل المرضى على دفعات (Supabase يرجع 1000 صف كحد أقصى لكل استعلام)
-    const pageSize = 1000;
-    let all = [];
-    let from = 0;
-    for (;;) {
-      const { data, error } = await sb
-        .from("patients")
-        .select("*")
-        .order("created_at", { ascending: false })
-        .range(from, from + pageSize - 1);
-      if (error) throw error;
-      all = all.concat(data || []);
-      if (!data || data.length < pageSize) break;
-      from += pageSize;
+    // جلب الأعمدة الخفيفة فقط (بدون photo/Base64) + ترقيم على الخادم للسرعة
+    let query = sb
+      .from("patients")
+      .select("id, name, phone, condition, diagnosis, created_at, last_visit", { count: "exact" })
+      .order("created_at", { ascending: false });
+
+    const needle = archiveQuery.trim();
+    if (needle) {
+      const esc = needle.replace(/[%_,()]/g, (m) => "\\" + m);
+      query = query.or(`name.ilike.%${esc}%,phone.ilike.%${esc}%`);
     }
-    archiveCache = all;
-    // العدد الفعلي من قاعدة البيانات عبر دالة RPC (يتجاوز حد 1000 ولا يتأثر بحدود PostgREST)
-    const { data: stats, error: statsErr } = await sb.rpc("patient_stats");
-    if (statsErr) console.error(statsErr);
-    $("statTotal").textContent = stats?.total_patients ?? archiveCache.length;
-    $("statVisits").textContent = stats?.total_visits ?? "—";
-    renderArchive("");
+
+    const from = archivePage * ARCHIVE_PAGE_SIZE;
+    const { data, error, count } = await query.range(from, from + ARCHIVE_PAGE_SIZE - 1);
+    if (error) throw error;
+
+    renderArchive(data || []);
+    const total = count ?? 0;
+    const totalPages = Math.max(1, Math.ceil(total / ARCHIVE_PAGE_SIZE));
+    $("pageInfo").textContent = total
+      ? `صفحة ${archivePage + 1} من ${totalPages} — ${total} مريض`
+      : "لا نتائج";
+    $("pagePrev").disabled = archivePage <= 0;
+    $("pageNext").disabled = archivePage + 1 >= totalPages;
   } catch (err) {
     console.error(err);
     body.innerHTML = `<tr><td colspan="7" style="color:var(--danger)">تعذّر تحميل الأرشيف: ${escapeHtml(err.message || err)}</td></tr>`;
   }
 }
 
-function renderArchive(q) {
+function renderArchive(rows) {
   const body = $("archiveBody");
-  const needle = q.trim().toLowerCase();
-  const rows = needle
-    ? archiveCache.filter((p) => (p.name || "").toLowerCase().includes(needle) || (p.phone || "").includes(needle))
-    : archiveCache;
-
   body.innerHTML = "";
   if (!rows.length) {
-    body.innerHTML = `<tr class="archive-empty"><td colspan="7">${needle ? "لا توجد نتائج مطابقة" : "الأرشيف فارغ — أضف أول مريض من بطاقة «مريض جديد»"}</td></tr>`;
+    body.innerHTML = `<tr class="archive-empty"><td colspan="7">${archiveQuery.trim() ? "لا توجد نتائج مطابقة" : "الأرشيف فارغ — أضف أول مريض من بطاقة «مريض جديد»"}</td></tr>`;
     return;
   }
+  const startNo = archivePage * ARCHIVE_PAGE_SIZE;
   rows.forEach((p, i) => {
     const tr = document.createElement("tr");
     tr.innerHTML = `
-      <td>${i + 1}</td>
+      <td>${startNo + i + 1}</td>
       <td><strong>${escapeHtml(p.name)}</strong></td>
       <td dir="ltr" style="text-align:right">${escapeHtml(p.phone || "—")}</td>
       <td>${escapeHtml((p.condition || "").slice(0, 40))}${(p.condition || "").length > 40 ? "…" : ""}</td>
@@ -676,4 +693,19 @@ function renderArchive(q) {
   });
 }
 
-$("archiveSearch").addEventListener("input", (e) => renderArchive(e.target.value));
+let archiveSearchTimer;
+$("archiveSearch").addEventListener("input", (e) => {
+  clearTimeout(archiveSearchTimer);
+  archiveSearchTimer = setTimeout(() => {
+    archiveQuery = e.target.value;
+    archivePage = 0;
+    fetchArchivePage();
+  }, 250);
+});
+
+$("pagePrev").addEventListener("click", () => {
+  if (archivePage > 0) { archivePage--; fetchArchivePage(); }
+});
+$("pageNext").addEventListener("click", () => {
+  archivePage++; fetchArchivePage();
+});

@@ -434,6 +434,18 @@ button, input, select, textarea { font-family: inherit; font-size: inherit; colo
 .archive-table .row-actions { display: flex; gap: 6px; white-space: nowrap; }
 .archive-empty td { text-align: center; color: var(--muted); padding: 24px; }
 
+/* ترقيم صفحات الأرشيف */
+.pager {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 14px;
+  margin-top: 16px;
+  flex-wrap: wrap;
+}
+.pager .page-info { font-size: 13px; color: var(--muted); font-weight: 600; }
+.pager .btn:disabled { opacity: 0.5; cursor: default; }
+
 /* ---------- ورقة PDF ---------- */
 .pdf-sheet {
   display: none;
